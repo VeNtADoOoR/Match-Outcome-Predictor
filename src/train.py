@@ -1,27 +1,20 @@
-from sklearn.model_selection import train_test_split
+import os
+import joblib
 #from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report
+from sklearn.metrics import accuracy_score, classification_report, log_loss
 from xgboost import XGBClassifier
-from ingest import load_data, validate_games, create_target, clean_data
-from features import build_all_features
+from ingest import PROJECT_ROOT, load_data, validate_games, create_target, clean_data
+from features import FEATURES, build_all_features
 
-def prepare_training_data(df):
+MODEL_PATH = os.path.join(PROJECT_ROOT, 'xgboost_engine.pkl')
+
+def split_by_date(df, test_size=0.2):
     """
-    Slices the master dataset into the exact features the model is allowed to see.
+    Trains on the older matches and tests on the most recent ones, like in real use.
+    Matches played on the same day always stay on the same side.
     """
-    features = [
-        'form_difference', 
-        'goal_difference_advantage', 
-        'rest_days_advantage'
-    ]
-    
-    # Drop rows that have NaN values
-    ml_df = df.dropna(subset=features).copy()
-    
-    X = ml_df[features]
-    y = ml_df['outcome']
-    
-    return X, y
+    cutoff = df['date'].quantile(1 - test_size)
+    return df[df['date'] < cutoff], df[df['date'] >= cutoff]
 
 def train_baseline_model(X_train, y_train):
     """
@@ -34,7 +27,7 @@ def train_baseline_model(X_train, y_train):
     #Old model --> 48.76% accuracy
     #model = RandomForestClassifier(n_estimators=100, max_depth=5, random_state=42)
 
-    #New one --> 48.56% accuracy
+    #New one --> 48.56% accuracy (both measured with the old random split)
     model = XGBClassifier(
         n_estimators=100, 
         learning_rate=0.1, 
@@ -46,21 +39,23 @@ def train_baseline_model(X_train, y_train):
     
     return model
 
-def evaluate_model(model, X_test, y_test):#
+def evaluate_model(model, X_test, y_test, title):
     """
     Tests the model on unseen data and prints the final report.
     """
-    predictions = model.predict(X_test)
+    probabilities = model.predict_proba(X_test)
+    predictions = probabilities.argmax(axis=1)
     
     accuracy = accuracy_score(y_test, predictions)
     print("\n" + "="*40)
-    print("*|* BASELINE MODEL RESULTS *|*")
+    print(f"*|* {title} *|*")
     print("="*40)
-    print(f"Overall Accuracy: {accuracy * 100:.2f}%\n")
+    print(f"Overall Accuracy: {accuracy * 100:.2f}%")
+    print(f"Log loss: {log_loss(y_test, probabilities):.4f}\n")
     
     print("Detailed Classification Report:")
     # 0 = Draw, 1 = Home Win, 2 = Away Win
-    print(classification_report(y_test, predictions, target_names=['Draw (0)', 'Home Win (1)', 'Away Win (2)']))
+    print(classification_report(y_test, predictions, target_names=['Draw (0)', 'Home Win (1)', 'Away Win (2)'], zero_division=0))
 
 if __name__ == "__main__":
     #Run the entire ETL pipeline automatically
@@ -73,9 +68,21 @@ if __name__ == "__main__":
     print("Calculating dynamic features...")
     final_data = build_all_features(clean_games, data['clubs'])
     
-    X, y = prepare_training_data(final_data)
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    train_df, test_df = split_by_date(final_data)
+    print(f"\nTraining on {len(train_df)} matches, testing on {len(test_df)} "
+          f"from {test_df['date'].min().date()} to {test_df['date'].max().date()}")
+    print(f"Always predicting a home win: {(test_df['outcome'] == 1).mean() * 100:.2f}% accuracy")
 
-    model = train_baseline_model(X_train, y_train)
-    evaluate_model(model, X_test, y_test)
-    
+    # Compare with and without Elo to see what it brings
+    feature_sets = {
+        'WITHOUT ELO': [f for f in FEATURES if f != 'elo_difference'],
+        'WITH ELO': FEATURES,
+    }
+    for title, features in feature_sets.items():
+        model = train_baseline_model(train_df[features], train_df['outcome'])
+        evaluate_model(model, test_df[features], test_df['outcome'], title)
+
+    # The app gets a model trained on every match, including the most recent ones
+    final_model = train_baseline_model(final_data[FEATURES], final_data['outcome'])
+    joblib.dump(final_model, MODEL_PATH)
+    print(f"Saved the app's model to {MODEL_PATH}")
